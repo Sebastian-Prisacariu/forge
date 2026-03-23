@@ -530,7 +530,8 @@ Begin your research now.
 async function invokeResearchAgent(
   promptFile: string,
   resourceDir: string,
-  timeoutMs: number
+  timeoutMs: number,
+  model?: string
 ): Promise<{ ok: boolean; output: string }> {
   const serverUrl = process.env.OPENCODE_SERVER || "http://127.0.0.1:4096"
 
@@ -546,6 +547,7 @@ async function invokeResearchAgent(
     "--attach", serverUrl,
     "--file", promptFile,
     "--title", "forge-research", // Distinctive title for cleanup
+    ...(model ? ["-m", model] : []),
     "--",
     "Research the question thoroughly. Provide a comprehensive answer with code examples and file citations.",
   ]
@@ -609,6 +611,7 @@ Commands:
 Research Options:
   <resource> <question>    Research specific resource only
   --all, -a                Search all resources
+  --model, -m <model>      Model for research agent (default: OpenCode default)
   --timeout, -t <min>      Custom timeout (default: 5min, max: 30min)
 
 Add Options:
@@ -1156,6 +1159,14 @@ async function research(args: string[]) {
     args.splice(allIdx, 1)
   }
 
+  // Parse --model flag
+  let model: string | undefined
+  const modelIdx = args.findIndex((a) => a === "--model" || a === "-m")
+  if (modelIdx !== -1 && args[modelIdx + 1]) {
+    model = args[modelIdx + 1]
+    args.splice(modelIdx, 2)
+  }
+
   // Load config to check resource names
   const config = loadConfig()
   const resourceNames = Object.keys(config.resources)
@@ -1242,7 +1253,7 @@ async function research(args: string[]) {
   console.log(`Timeout: ${timeoutMinutes} minutes\n`)
 
   try {
-    const result = await invokeResearchAgent(promptFile, resourceDir, timeoutMs)
+    const result = await invokeResearchAgent(promptFile, resourceDir, timeoutMs, model)
     if (result.ok) {
       console.log(result.output)
     } else {

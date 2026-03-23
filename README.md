@@ -100,6 +100,9 @@ forge clean
 # Search all resources
 forge --all "dependency injection patterns"
 
+# Use a specific model for research
+forge --model anthropic/claude-sonnet-4 "complex architectural question"
+
 # Custom timeout (default: 5min, max: 30min)
 forge --timeout 10 "complex architectural question"
 ```
