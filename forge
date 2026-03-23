@@ -1,0 +1,1272 @@
+#!/usr/bin/env bun
+/**
+ * Forge CLI - Research command
+ * 
+ * Wraps btca resources + OpenCode to spawn a research agent.
+ * Auto-starts OpenCode server if not running.
+ */
+
+import { spawn, execSync, type ChildProcess } from "node:child_process"
+import { readFileSync, existsSync, mkdirSync, writeFileSync, unlinkSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
+
+// -----------------------------------------------------------------------------
+// Configuration
+// -----------------------------------------------------------------------------
+
+const BTCA_CONFIG_PATH = join(homedir(), ".config", "btca", "btca.config.jsonc")
+const LEGACY_CONFIG_PATH = join(homedir(), ".config", "btca", "resources.json")
+const INDEX_CACHE_PATH = join(homedir(), ".local", "share", "btca", "lien-index.json")
+const RESOURCES_DIR = join(homedir(), ".local", "share", "btca", "resources")
+const LOCK_FILE_PATH = join(homedir(), ".local", "share", "forge", "forge.lock")
+const SERVER_PID_PATH = join(homedir(), ".local", "share", "forge", "server.pid")
+const DEFAULT_PORT = 4096
+const DEFAULT_TIMEOUT_MINUTES = 5
+const MAX_TIMEOUT_MINUTES = 30
+const LOCK_TIMEOUT_MS = 10 * 60 * 1000 // 10 minutes - stale lock threshold
+
+// Directories to remove after cloning (bloat that causes glob issues)
+const BLOAT_DIRS = [
+  "node_modules",
+  ".git/objects/pack", // Keep .git but remove large pack files
+  "dist",
+  "build",
+  ".next",
+  ".nuxt",
+  ".output",
+  "coverage",
+  ".turbo",
+  ".cache",
+  ".parcel-cache",
+  "out",
+  ".vercel",
+  ".netlify",
+]
+
+// -----------------------------------------------------------------------------
+// Types
+// -----------------------------------------------------------------------------
+
+interface BtcaResource {
+  type: string
+  name: string
+  url: string
+  branch?: string
+  searchPath?: string
+  searchPaths?: string[]
+  specialNotes?: string
+}
+
+interface BtcaConfig {
+  resources: BtcaResource[]
+}
+
+interface Resource {
+  url: string
+  branch?: string
+  searchPaths?: string[]
+  notes?: string
+}
+
+interface Config {
+  resources: Record<string, Resource>
+}
+
+interface IndexCache {
+  indexed: Record<string, { timestamp: number; path: string }>
+}
+
+interface ResourceInfo {
+  name: string
+  path: string
+  notes?: string
+  searchPaths?: string[]
+}
+
+// -----------------------------------------------------------------------------
+// Config Loading
+// -----------------------------------------------------------------------------
+
+function stripJsonComments(text: string): string {
+  // Remove single-line comments (// ...)
+  return text.replace(/^\s*\/\/.*$/gm, "").replace(/,(\s*[}\]])/g, "$1")
+}
+
+function loadConfig(): Config {
+  // Try btca.config.jsonc first (has all resources)
+  if (existsSync(BTCA_CONFIG_PATH)) {
+    try {
+      const raw = readFileSync(BTCA_CONFIG_PATH, "utf-8")
+      const btcaConfig: BtcaConfig = JSON.parse(stripJsonComments(raw))
+      
+      // Convert array format to record format
+      const resources: Record<string, Resource> = {}
+      for (const r of btcaConfig.resources) {
+        resources[r.name] = {
+          url: r.url,
+          branch: r.branch,
+          searchPaths: r.searchPath ? [r.searchPath] : r.searchPaths,
+          notes: r.specialNotes,
+        }
+      }
+      return { resources }
+    } catch (e) {
+      console.error(`Warning: Failed to parse ${BTCA_CONFIG_PATH}:`, e)
+    }
+  }
+
+  // Fall back to legacy resources.json
+  if (existsSync(LEGACY_CONFIG_PATH)) {
+    try {
+      return JSON.parse(readFileSync(LEGACY_CONFIG_PATH, "utf-8"))
+    } catch {
+      return { resources: {} }
+    }
+  }
+
+  return { resources: {} }
+}
+
+function loadIndexCache(): IndexCache {
+  if (!existsSync(INDEX_CACHE_PATH)) {
+    return { indexed: {} }
+  }
+  try {
+    return JSON.parse(readFileSync(INDEX_CACHE_PATH, "utf-8"))
+  } catch {
+    return { indexed: {} }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Lock File Management (prevents concurrent sessions)
+// -----------------------------------------------------------------------------
+
+interface LockInfo {
+  pid: number
+  startTime: number
+  question: string
+}
+
+function acquireLock(question: string): boolean {
+  const lockDir = join(homedir(), ".local", "share", "forge")
+  if (!existsSync(lockDir)) {
+    mkdirSync(lockDir, { recursive: true })
+  }
+
+  // Check for existing lock
+  if (existsSync(LOCK_FILE_PATH)) {
+    try {
+      const existing: LockInfo = JSON.parse(readFileSync(LOCK_FILE_PATH, "utf-8"))
+      const age = Date.now() - existing.startTime
+
+      // Check if lock is stale (older than threshold)
+      if (age < LOCK_TIMEOUT_MS) {
+        // Check if process is still running
+        try {
+          process.kill(existing.pid, 0) // Signal 0 = check existence
+          console.error(`Another forge session is already running (PID ${existing.pid})`)
+          console.error(`Question: "${existing.question}"`)
+          console.error(`Started ${Math.round(age / 1000)}s ago`)
+          console.error(`\nWait for it to complete or remove: ${LOCK_FILE_PATH}`)
+          return false
+        } catch {
+          // Process not running, lock is stale
+        }
+      }
+      // Lock is stale, remove it
+      unlinkSync(LOCK_FILE_PATH)
+    } catch {
+      // Invalid lock file, remove it
+      try { unlinkSync(LOCK_FILE_PATH) } catch {}
+    }
+  }
+
+  // Write new lock
+  const lockInfo: LockInfo = {
+    pid: process.pid,
+    startTime: Date.now(),
+    question,
+  }
+  writeFileSync(LOCK_FILE_PATH, JSON.stringify(lockInfo))
+  return true
+}
+
+function releaseLock(): void {
+  try {
+    if (existsSync(LOCK_FILE_PATH)) {
+      const existing: LockInfo = JSON.parse(readFileSync(LOCK_FILE_PATH, "utf-8"))
+      // Only remove if it's our lock
+      if (existing.pid === process.pid) {
+        unlinkSync(LOCK_FILE_PATH)
+      }
+    }
+  } catch {
+    // Ignore errors during cleanup
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Get resource paths (from btca cloned repos)
+// -----------------------------------------------------------------------------
+
+function getResourcePath(name: string): string | null {
+  const path = join(RESOURCES_DIR, name)
+  if (existsSync(join(path, ".git"))) {
+    return path
+  }
+  return null
+}
+
+// -----------------------------------------------------------------------------
+// Server Management
+// -----------------------------------------------------------------------------
+
+async function checkServerRunning(port: number = DEFAULT_PORT): Promise<boolean> {
+  const url = process.env.OPENCODE_SERVER || `http://127.0.0.1:${port}`
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      signal: AbortSignal.timeout(2000),
+    })
+    return response.ok
+  } catch {
+    return false
+  }
+}
+
+function checkOpenCodeInstalled(): boolean {
+  try {
+    execSync("which opencode", { stdio: "ignore" })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function startServer(port: number = DEFAULT_PORT): Promise<boolean> {
+  // Check if another process is already starting the server
+  const pidDir = join(homedir(), ".local", "share", "forge")
+  if (!existsSync(pidDir)) {
+    mkdirSync(pidDir, { recursive: true })
+  }
+
+  if (existsSync(SERVER_PID_PATH)) {
+    try {
+      const pidStr = readFileSync(SERVER_PID_PATH, "utf-8").trim()
+      const pid = parseInt(pidStr, 10)
+      if (!isNaN(pid)) {
+        try {
+          process.kill(pid, 0)
+          // Process exists, wait a bit for it to be ready
+          console.log("Server startup in progress, waiting...")
+          for (let i = 0; i < 20; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 500))
+            if (await checkServerRunning(port)) {
+              console.log(`OpenCode server ready at http://127.0.0.1:${port}\n`)
+              return true
+            }
+          }
+        } catch {
+          // PID doesn't exist, clean up stale file
+          unlinkSync(SERVER_PID_PATH)
+        }
+      }
+    } catch {
+      // Invalid PID file
+      try { unlinkSync(SERVER_PID_PATH) } catch {}
+    }
+  }
+
+  console.log(`Starting OpenCode server on port ${port}...`)
+
+  const proc = spawn("opencode", ["serve", "--port", port.toString()], {
+    detached: true,
+    stdio: "ignore",
+  })
+  
+  // Write server PID for other processes to check
+  if (proc.pid) {
+    writeFileSync(SERVER_PID_PATH, proc.pid.toString())
+  }
+  proc.unref()
+
+  // Wait for server to be ready (up to 15 seconds)
+  console.log("Waiting for server to be ready...")
+  for (let i = 0; i < 30; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    if (await checkServerRunning(port)) {
+      console.log(`OpenCode server ready at http://127.0.0.1:${port}\n`)
+      return true
+    }
+  }
+
+  console.error("Timeout waiting for OpenCode server to start")
+  // Clean up PID file on failure
+  try { unlinkSync(SERVER_PID_PATH) } catch {}
+  return false
+}
+
+async function ensureServer(): Promise<boolean> {
+  if (await checkServerRunning()) {
+    return true
+  }
+
+  // If OPENCODE_SERVER env var is set, user expects an external server - don't auto-start
+  if (process.env.OPENCODE_SERVER) {
+    console.error(`Error: OpenCode server not reachable at ${process.env.OPENCODE_SERVER}`)
+    console.error("Either start the server or unset OPENCODE_SERVER to auto-start locally.")
+    return false
+  }
+
+  if (!checkOpenCodeInstalled()) {
+    console.error("Error: OpenCode is not installed.")
+    console.error("Install it from: https://opencode.ai")
+    return false
+  }
+
+  return await startServer()
+}
+
+// -----------------------------------------------------------------------------
+// Resource Selection (LLM-based)
+// -----------------------------------------------------------------------------
+
+interface ResourceDescription {
+  name: string
+  description: string
+}
+
+function getResourceDescriptions(config: Config): ResourceDescription[] {
+  const descriptions: Record<string, string> = {
+    "effect": "Effect-TS - Functional programming library for TypeScript with typed errors, dependency injection, and concurrency",
+    "effect-atom": "State management library built on Effect, similar to Jotai but with Effect integration",
+    "effect-trpc": "tRPC-style RPC framework built on Effect with type-safe procedures and middleware",
+    "opencode": "AI-powered coding assistant CLI and server",
+    "nextjs": "Next.js - React framework for production with SSR, API routes, and app router",
+    "xstate": "XState - State machines and statecharts for JavaScript/TypeScript",
+    "trpc": "tRPC - End-to-end typesafe APIs for TypeScript",
+  }
+
+  return Object.keys(config.resources).map(name => ({
+    name,
+    description: descriptions[name] || `${name} codebase`
+  }))
+}
+
+async function selectResources(
+  question: string,
+  availableResources: ResourceDescription[]
+): Promise<string[]> {
+  const serverUrl = process.env.OPENCODE_SERVER || "http://127.0.0.1:4096"
+  
+  // Get session IDs before (for cleanup)
+  const sessionsBefore = await getSessionIds()
+  
+  const resourceList = availableResources
+    .map(r => `- ${r.name}: ${r.description}`)
+    .join("\n")
+
+  const prompt = `You are a resource selector. Given a question, select which codebases are relevant.
+
+Available resources:
+${resourceList}
+
+Question: "${question}"
+
+Reply with ONLY a JSON array of resource names that are relevant. Examples:
+- For "how to handle errors in Effect" → ["effect"]
+- For "Effect-TS Layer patterns" → ["effect"]
+- For "effect-trpc middleware" → ["effect-trpc"]
+- For "Next.js API routes with tRPC" → ["nextjs", "trpc"]
+- For "state machines in React" → ["xstate"]
+- For "effect-atom vs jotai" → ["effect-atom"]
+
+If unsure or question is very general, include the most likely resource.
+Reply with ONLY the JSON array, nothing else.`
+
+  const proc = Bun.spawn([
+    "opencode", "run",
+    "--attach", serverUrl,
+    "-m", "anthropic/claude-haiku-4-5",
+    "--title", "forge-select", // For identification
+    "--", prompt
+  ], {
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "ignore",
+  })
+
+  const output = await new Response(proc.stdout).text()
+  await proc.exited
+  
+  // Clean up ephemeral session
+  try {
+    const sessionsAfter = await getSessionIds()
+    for (const id of sessionsAfter) {
+      if (!sessionsBefore.has(id)) {
+        await deleteSession(id)
+        break
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+
+  // Parse the JSON array from output
+  // The output might have ANSI codes and other text, so we need to extract the JSON
+  const jsonMatch = output.match(/\[[\s\S]*?\]/)
+  if (jsonMatch) {
+    try {
+      const selected = JSON.parse(jsonMatch[0]) as string[]
+      // Filter to only include valid resource names
+      const validNames = availableResources.map(r => r.name)
+      const filtered = selected.filter(name => validNames.includes(name))
+      if (filtered.length > 0) {
+        return filtered
+      }
+    } catch {
+      // Fall through to default
+    }
+  }
+
+  // Default: return all resources if parsing fails
+  return availableResources.map(r => r.name)
+}
+
+// -----------------------------------------------------------------------------
+// Prompt Management
+// -----------------------------------------------------------------------------
+
+function createPromptFile(content: string, resourceDir: string): string {
+  // Create prompt file INSIDE the resource directory so OpenCode can read it
+  // (OpenCode rejects files outside its --dir for security)
+  const tempDir = join(resourceDir, ".forge-temp")
+  if (!existsSync(tempDir)) {
+    mkdirSync(tempDir, { recursive: true })
+  }
+  const filename = `research-${Date.now()}.md`
+  const filepath = join(tempDir, filename)
+  writeFileSync(filepath, content, "utf-8")
+  return filepath
+}
+
+function cleanupPromptFile(filepath: string): void {
+  try {
+    if (existsSync(filepath)) {
+      unlinkSync(filepath)
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Research Prompt Builder
+// -----------------------------------------------------------------------------
+
+function buildResearchPrompt(question: string, resources: ResourceInfo[]): string {
+  // Build resource list with search paths
+  const resourceList = resources
+    .map((r) => {
+      const searchInfo = r.searchPaths?.length 
+        ? ` (search in: ${r.searchPaths.join(", ")})` 
+        : ""
+      return `- **${r.name}**: \`${r.path}\`${searchInfo}${r.notes ? ` - ${r.notes}` : ""}`
+    })
+    .join("\n")
+
+  // Generate example glob patterns based on searchPaths
+  const globExamples = resources
+    .flatMap((r) => {
+      if (r.searchPaths?.length) {
+        return r.searchPaths.map(sp => `glob "${r.path}/${sp}/**/*.ts"`)
+      }
+      return [`glob "${r.path}/src/**/*.ts"`, `glob "${r.path}/packages/**/*.ts"`]
+    })
+    .slice(0, 4) // Limit to 4 examples
+    .map(ex => `   ${ex}`)
+    .join("\n")
+
+  return `# Research Task
+
+You are a code research agent. Answer the developer's question by exploring the available codebases.
+
+## Question
+
+"${question}"
+
+## Available Codebases
+
+${resourceList}
+
+## Instructions
+
+IMPORTANT: Use the FULL ABSOLUTE PATHS and specified search directories.
+
+1. Use **glob** with absolute paths targeting SPECIFIC subdirectories:
+${globExamples}
+   - NEVER glob the entire repo with \`**/*\` (node_modules causes stack overflow)
+2. Use **grep** with absolute paths to search for patterns
+3. Use **read** to examine file contents
+4. Look at tests for usage examples
+
+## Output
+
+Provide a comprehensive answer with:
+- Clear explanation
+- Code examples (copy from source when possible)
+- File citations in \`file:line\` format
+
+Begin your research now.
+`
+}
+
+// -----------------------------------------------------------------------------
+// Agent Invocation
+// -----------------------------------------------------------------------------
+
+async function invokeResearchAgent(
+  promptFile: string,
+  resourceDir: string,
+  timeoutMs: number
+): Promise<{ ok: boolean; output: string }> {
+  const serverUrl = process.env.OPENCODE_SERVER || "http://127.0.0.1:4096"
+
+  // Get session IDs before running (to find new session later)
+  const sessionsBefore = await getSessionIds()
+
+  // Note: We intentionally DON'T use --dir because:
+  // 1. It restricts file access to only that directory
+  // 2. When multiple resources are selected, the agent needs access to all paths
+  // 3. The prompt includes absolute paths to all resources
+  const args = [
+    "run",
+    "--attach", serverUrl,
+    "--file", promptFile,
+    "--title", "forge-research", // Distinctive title for cleanup
+    "--",
+    "Research the question thoroughly. Provide a comprehensive answer with code examples and file citations.",
+  ]
+
+  // Use Bun.spawn for better compatibility
+  const proc = Bun.spawn(["opencode", ...args], {
+    cwd: resourceDir,
+    env: process.env,
+    stdout: "inherit",
+    stderr: "inherit",
+    stdin: "ignore",
+  })
+
+  // Set up timeout
+  const timeoutId = setTimeout(() => {
+    proc.kill()
+  }, timeoutMs)
+
+  const exitCode = await proc.exited
+  clearTimeout(timeoutId)
+
+  // Clean up the ephemeral session (don't clutter history)
+  try {
+    const sessionsAfter = await getSessionIds()
+    for (const id of sessionsAfter) {
+      if (!sessionsBefore.has(id)) {
+        await deleteSession(id)
+        break // Only delete the one new session
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+
+  if (exitCode !== 0) {
+    return {
+      ok: false,
+      output: `Agent exited with code ${exitCode}`,
+    }
+  }
+
+  return { ok: true, output: "(output streamed above)" }
+}
+
+// -----------------------------------------------------------------------------
+// Help
+// -----------------------------------------------------------------------------
+
+const HELP = `
+forge - Research codebases with AI
+
+Commands:
+  forge <question>                   Ask a question (auto-selects resources)
+  forge research [options] <q>       Research with options
+  forge add <package> [options]      Add a new resource (LLM-assisted)
+  forge update [resource]            Update resource(s) to latest
+  forge clean                        Remove bloat (node_modules, dist, etc.)
+  forge list                         List configured resources
+  forge --help                       Show this help
+
+Research Options:
+  <resource> <question>    Research specific resource only
+  --all, -a                Search all resources
+  --timeout, -t <min>      Custom timeout (default: 5min, max: 30min)
+
+Add Options:
+  --branch, -b <branch>    Specify branch/tag (default: main)
+  --name, -n <name>        Custom resource name (for multiple versions)
+
+Examples:
+  forge "how to handle errors in Effect"       → auto-selects [effect]
+  forge research effect "Layer patterns"       → uses [effect]
+  forge add zod                                → finds and adds Zod
+  forge add effect -b v3.0 -n effect-v3        → add Effect v3.0 as "effect-v3"
+  forge update                                 → update all cloned resources
+  forge clean                                  → remove node_modules, dist, etc.
+
+Note: Sessions are ephemeral (not saved to history).
+`
+
+// -----------------------------------------------------------------------------
+// Main
+// -----------------------------------------------------------------------------
+
+async function main() {
+  const args = process.argv.slice(2)
+
+  // Handle help
+  if (args.length === 0 || args[0] === "--help" || args[0] === "-h") {
+    console.log(HELP)
+    process.exit(0)
+  }
+
+  // Handle subcommands
+  const command = args[0]
+
+  if (command === "research") {
+    await research(args.slice(1))
+  } else if (command === "explore") {
+    // Alias for research
+    await research(args.slice(1))
+  } else if (command === "list") {
+    listResources()
+  } else if (command === "add") {
+    await addResource(args.slice(1))
+  } else if (command === "update") {
+    await updateResources(args.slice(1))
+  } else if (command === "clean") {
+    await cleanupAllResources()
+  } else {
+    // Assume it's a direct question (implicit research)
+    await research(args)
+  }
+}
+
+function listResources() {
+  const config = loadConfig()
+  const resourceNames = Object.keys(config.resources)
+  
+  if (resourceNames.length === 0) {
+    console.log("No resources configured.")
+    return
+  }
+  
+  console.log("\nConfigured resources:\n")
+  for (const name of resourceNames) {
+    const r = config.resources[name]
+    const path = getResourcePath(name)
+    const status = path ? "cloned" : "not cloned"
+    console.log(`  ${name} [${status}]`)
+    console.log(`    url: ${r.url}`)
+    if (r.notes) console.log(`    notes: ${r.notes}`)
+  }
+  console.log("")
+}
+
+// -----------------------------------------------------------------------------
+// Add Resource (LLM-assisted)
+// -----------------------------------------------------------------------------
+
+async function addResource(args: string[]) {
+  if (args.length === 0 || args[0] === "--help" || args[0] === "-h") {
+    console.log(`
+forge add - Add a new resource using LLM assistance
+
+Usage:
+  forge add <package> [options]
+
+Options:
+  --branch, -b <branch>    Specify branch or tag (default: main)
+  --name, -n <name>        Custom name for the resource (enables multiple versions)
+
+Examples:
+  forge add zod                              Find and add Zod library
+  forge add zod --branch v3.22.0             Add specific version
+  forge add effect --branch v2.0 --name effect-v2   Add as "effect-v2"
+  forge add "react query"                    Find TanStack Query
+  forge add https://github.com/...           Add GitHub URL directly
+
+Multiple Versions:
+  forge add effect                           → effect (main branch)
+  forge add effect -b v3.0 -n effect-v3      → effect-v3 (v3.0 tag)
+  forge add effect -b next -n effect-next    → effect-next (next branch)
+
+The LLM will find and verify packages before adding them.
+`)
+    return
+  }
+
+  // Parse --branch flag
+  let branch = "main"
+  const branchIdx = args.findIndex((a) => a === "--branch" || a === "-b")
+  if (branchIdx !== -1 && args[branchIdx + 1]) {
+    branch = args[branchIdx + 1]
+    args.splice(branchIdx, 2)
+  }
+
+  // Parse --name flag
+  let customName: string | undefined
+  const nameIdx = args.findIndex((a) => a === "--name" || a === "-n")
+  if (nameIdx !== -1 && args[nameIdx + 1]) {
+    customName = args[nameIdx + 1]
+    args.splice(nameIdx, 2)
+  }
+
+  const query = args.join(" ")
+  
+  // Ensure server is running (needed for LLM)
+  if (!query.startsWith("https://github.com/")) {
+    const serverOk = await ensureServer()
+    if (!serverOk) {
+      process.exit(1)
+    }
+  }
+
+  // Check if it's a direct GitHub URL
+  if (query.startsWith("https://github.com/")) {
+    await addDirectUrl(query, branch, customName)
+    return
+  }
+
+  console.log(`\nSearching for "${query}"...\n`)
+
+  // Use LLM to find the package
+  const result = await findPackage(query)
+  
+  if (!result.found) {
+    console.error(`Could not find a matching package for "${query}"`)
+    if (result.message) {
+      console.log(result.message)
+    }
+    process.exit(1)
+  }
+
+  // Use custom name if provided, otherwise use the LLM-suggested name
+  const resourceName = customName || result.name
+
+  // Show what was found
+  console.log(`Found: ${result.name}`)
+  console.log(`  URL: ${result.url}`)
+  console.log(`  Branch: ${branch}`)
+  if (customName) {
+    console.log(`  Name: ${customName} (custom)`)
+  }
+  console.log(`  Description: ${result.description}`)
+  console.log()
+
+  // Add to config and verify by cloning
+  const success = await addToConfigAndVerify(resourceName, result.url, branch, result.description)
+  if (success) {
+    console.log(`\nAdded "${resourceName}" to forge resources.`)
+    console.log(`Run "forge research ${resourceName} <question>" to start researching.`)
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Update Resources
+// -----------------------------------------------------------------------------
+
+async function updateResources(args: string[]) {
+  const config = loadConfig()
+  const resourceNames = Object.keys(config.resources)
+
+  if (resourceNames.length === 0) {
+    console.log("No resources configured.")
+    return
+  }
+
+  // If a specific resource is given, update only that one
+  const targetResource = args[0]
+  const resourcesToUpdate = targetResource 
+    ? [targetResource]
+    : resourceNames
+
+  // Verify target exists
+  if (targetResource && !resourceNames.includes(targetResource)) {
+    console.error(`Resource "${targetResource}" not found.`)
+    console.log(`Available: ${resourceNames.join(", ")}`)
+    process.exit(1)
+  }
+
+  console.log(`\nUpdating resources...\n`)
+
+  for (const name of resourcesToUpdate) {
+    const repoPath = join(RESOURCES_DIR, name)
+    
+    if (!existsSync(join(repoPath, ".git"))) {
+      console.log(`  ${name}: not cloned, skipping`)
+      continue
+    }
+
+    console.log(`  ${name}: updating...`)
+    
+    // Fetch and pull
+    const fetchResult = await runGit(["fetch", "--depth", "1"], repoPath)
+    if (!fetchResult.ok) {
+      console.log(`  ${name}: fetch failed - ${fetchResult.output.slice(0, 50)}`)
+      continue
+    }
+
+    const pullResult = await runGit(["pull", "--ff-only"], repoPath)
+    if (pullResult.ok) {
+      console.log(`  ${name}: updated`)
+    } else {
+      // Try reset to origin
+      const resetResult = await runGit(["reset", "--hard", "origin/HEAD"], repoPath)
+      if (resetResult.ok) {
+        console.log(`  ${name}: reset to latest`)
+      } else {
+        console.log(`  ${name}: update failed`)
+      }
+    }
+  }
+
+  console.log("\nDone.")
+}
+
+async function runGit(args: string[], cwd: string): Promise<{ ok: boolean; output: string }> {
+  const proc = Bun.spawn(["git", ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+
+  const stdout = await new Response(proc.stdout).text()
+  const stderr = await new Response(proc.stderr).text()
+  const exitCode = await proc.exited
+
+  return {
+    ok: exitCode === 0,
+    output: stdout || stderr,
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Bloat Cleanup
+// -----------------------------------------------------------------------------
+
+async function cleanupBloat(repoPath: string): Promise<void> {
+  for (const dir of BLOAT_DIRS) {
+    const fullPath = join(repoPath, dir)
+    if (existsSync(fullPath)) {
+      try {
+        // Use rm -rf for speed
+        const proc = Bun.spawn(["rm", "-rf", fullPath], {
+          stdout: "ignore",
+          stderr: "ignore",
+        })
+        await proc.exited
+      } catch {
+        // Ignore errors
+      }
+    }
+  }
+}
+
+async function cleanupAllResources(): Promise<void> {
+  const config = loadConfig()
+  const resourceNames = Object.keys(config.resources)
+  
+  console.log("\nCleaning up bloat directories...\n")
+  
+  for (const name of resourceNames) {
+    const repoPath = join(RESOURCES_DIR, name)
+    if (existsSync(join(repoPath, ".git"))) {
+      process.stdout.write(`  ${name}: `)
+      await cleanupBloat(repoPath)
+      console.log("cleaned")
+    }
+  }
+  
+  console.log("\nDone.")
+}
+
+// -----------------------------------------------------------------------------
+// Session Management (ephemeral sessions)
+// -----------------------------------------------------------------------------
+
+interface Session {
+  id: string
+  title: string
+  createdAt: string
+}
+
+async function getSessionIds(): Promise<Set<string>> {
+  const proc = Bun.spawn(["opencode", "session", "list", "--format", "json", "-n", "50"], {
+    stdout: "pipe",
+    stderr: "ignore",
+  })
+  
+  const output = await new Response(proc.stdout).text()
+  await proc.exited
+  
+  try {
+    const sessions = JSON.parse(output) as Session[]
+    return new Set(sessions.map(s => s.id))
+  } catch {
+    return new Set()
+  }
+}
+
+async function deleteSession(sessionId: string): Promise<void> {
+  const proc = Bun.spawn(["opencode", "session", "delete", sessionId], {
+    stdout: "ignore",
+    stderr: "ignore",
+  })
+  await proc.exited
+}
+
+interface PackageResult {
+  found: boolean
+  name: string
+  url: string
+  description: string
+  message?: string
+}
+
+async function findPackage(query: string): Promise<PackageResult> {
+  const serverUrl = process.env.OPENCODE_SERVER || "http://127.0.0.1:4096"
+  
+  // Get session IDs before (for cleanup)
+  const sessionsBefore = await getSessionIds()
+
+  const prompt = `You are a package finder assistant. Find the GitHub repository for the requested package/library.
+
+Query: "${query}"
+
+Instructions:
+1. Identify what package/library the user is looking for
+2. Find the correct GitHub repository URL
+3. Verify it's a real, active repository
+
+Reply with ONLY a JSON object in this exact format:
+{
+  "found": true/false,
+  "name": "short-name-for-resource",
+  "url": "https://github.com/owner/repo",
+  "description": "Brief description of what this library does",
+  "message": "Optional message if not found or clarification needed"
+}
+
+Examples:
+- "zod" → {"found":true,"name":"zod","url":"https://github.com/colinhacks/zod","description":"TypeScript-first schema validation with static type inference"}
+- "react query" → {"found":true,"name":"tanstack-query","url":"https://github.com/TanStack/query","description":"Powerful asynchronous state management for TS/JS, React, Solid, Vue, Svelte and Angular"}
+- "nonexistent-pkg-xyz" → {"found":false,"name":"","url":"","description":"","message":"Could not find a package matching this query"}
+
+Reply with ONLY the JSON object, nothing else.`
+
+  const proc = Bun.spawn([
+    "opencode", "run",
+    "--attach", serverUrl,
+    "-m", "anthropic/claude-haiku-4-5",
+    "--title", "forge-find", // For identification
+    "--", prompt
+  ], {
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "ignore",
+  })
+
+  const output = await new Response(proc.stdout).text()
+  await proc.exited
+  
+  // Clean up ephemeral session
+  try {
+    const sessionsAfter = await getSessionIds()
+    for (const id of sessionsAfter) {
+      if (!sessionsBefore.has(id)) {
+        await deleteSession(id)
+        break
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+
+  // Parse the JSON from output
+  const jsonMatch = output.match(/\{[\s\S]*?\}/)
+  if (jsonMatch) {
+    try {
+      const result = JSON.parse(jsonMatch[0]) as PackageResult
+      return result
+    } catch {
+      // Fall through
+    }
+  }
+
+  return {
+    found: false,
+    name: "",
+    url: "",
+    description: "",
+    message: "Failed to parse LLM response"
+  }
+}
+
+async function addDirectUrl(url: string, branch: string, customName?: string): Promise<void> {
+  // Extract repo name from URL
+  const match = url.match(/github\.com\/[\w.-]+\/([\w.-]+?)(?:\.git)?(?:\/)?$/)
+  if (!match) {
+    console.error("Invalid GitHub URL format")
+    process.exit(1)
+  }
+  
+  const repoName = match[1].toLowerCase()
+  const name = customName || repoName
+  
+  console.log(`Adding ${name} from ${url} (branch: ${branch})...`)
+
+  const success = await addToConfigAndVerify(name, url, branch, "")
+  if (success) {
+    console.log(`\nAdded "${name}" to forge resources.`)
+  }
+}
+
+async function addToConfigAndVerify(
+  name: string, 
+  url: string, 
+  branch: string,
+  description: string
+): Promise<boolean> {
+  // Load current config
+  const configPath = BTCA_CONFIG_PATH
+  let config: BtcaConfig
+  
+  if (existsSync(configPath)) {
+    try {
+      const raw = readFileSync(configPath, "utf-8")
+      config = JSON.parse(stripJsonComments(raw))
+    } catch {
+      config = { resources: [] }
+    }
+  } else {
+    config = { resources: [] }
+  }
+
+  // Check if already exists
+  const existingIdx = config.resources.findIndex(r => r.name === name)
+  if (existingIdx !== -1) {
+    console.log(`Resource "${name}" already exists with URL: ${config.resources[existingIdx].url}`)
+    return false
+  }
+
+  // Add new resource to config
+  const newResource: BtcaResource = {
+    type: "git",
+    name,
+    url,
+    branch,
+    specialNotes: description || undefined,
+  }
+  config.resources.push(newResource)
+
+  // Write config (temporarily)
+  const configDir = join(homedir(), ".config", "btca")
+  if (!existsSync(configDir)) {
+    mkdirSync(configDir, { recursive: true })
+  }
+  writeFileSync(configPath, JSON.stringify(config, null, 2))
+
+  // Verify by cloning
+  console.log(`Verifying by cloning...`)
+  const repoPath = join(RESOURCES_DIR, name)
+  
+  // Ensure resources directory exists
+  if (!existsSync(RESOURCES_DIR)) {
+    mkdirSync(RESOURCES_DIR, { recursive: true })
+  }
+
+  // Try to clone
+  const cloneResult = await runGit([
+    "clone",
+    "--depth", "1",
+    "--branch", branch,
+    url,
+    repoPath,
+  ], RESOURCES_DIR)
+
+  if (!cloneResult.ok) {
+    // Clone failed - remove from config
+    console.error(`\nFailed to clone repository:`)
+    console.error(`  ${cloneResult.output.trim()}`)
+    console.error(`\nRemoving "${name}" from config...`)
+
+    // Remove the resource we just added
+    config.resources = config.resources.filter(r => r.name !== name)
+    writeFileSync(configPath, JSON.stringify(config, null, 2))
+
+    // Clean up partial clone if exists
+    const rmResult = await runGit(["rm", "-rf", repoPath], RESOURCES_DIR)
+    
+    return false
+  }
+
+  console.log(`Cloned successfully.`)
+  
+  // Remove bloat directories (node_modules, dist, etc.)
+  console.log(`Cleaning up bloat...`)
+  await cleanupBloat(repoPath)
+  
+  return true
+}
+
+async function research(args: string[]) {
+  if (args.length === 0 || args[0] === "--help" || args[0] === "-h") {
+    console.log(HELP)
+    return
+  }
+
+  // Parse flags
+  let timeoutMinutes = DEFAULT_TIMEOUT_MINUTES
+  let useAllResources = false
+
+  // Parse --timeout flag
+  const timeoutIdx = args.findIndex((a) => a === "--timeout" || a === "-t")
+  if (timeoutIdx !== -1 && args[timeoutIdx + 1]) {
+    const minutes = parseInt(args[timeoutIdx + 1], 10)
+    if (!isNaN(minutes) && minutes > 0) {
+      timeoutMinutes = Math.min(minutes, MAX_TIMEOUT_MINUTES)
+    }
+    args.splice(timeoutIdx, 2)
+  }
+
+  // Parse --all flag
+  const allIdx = args.findIndex((a) => a === "--all" || a === "-a")
+  if (allIdx !== -1) {
+    useAllResources = true
+    args.splice(allIdx, 1)
+  }
+
+  // Load config to check resource names
+  const config = loadConfig()
+  const resourceNames = Object.keys(config.resources)
+
+  // Parse resource and question
+  let targetResource: string | undefined
+  let question: string
+
+  if (args.length >= 2 && resourceNames.includes(args[0])) {
+    targetResource = args[0]
+    question = args.slice(1).join(" ")
+  } else {
+    question = args.join(" ")
+  }
+
+  if (!question.trim()) {
+    console.error("Error: Please provide a question.")
+    console.log(HELP)
+    process.exit(1)
+  }
+
+  // Acquire lock to prevent concurrent sessions
+  if (!acquireLock(question)) {
+    process.exit(1)
+  }
+
+  // Ensure server is running
+  const serverOk = await ensureServer()
+  if (!serverOk) {
+    releaseLock()
+    process.exit(1)
+  }
+
+  // Determine which resources to use
+  let resourcesToUse: string[]
+
+  if (targetResource) {
+    // User explicitly specified a resource
+    resourcesToUse = [targetResource]
+  } else if (useAllResources) {
+    // User wants all resources
+    resourcesToUse = resourceNames
+  } else {
+    // Auto-select resources based on question
+    console.log("Selecting relevant resources...")
+    const descriptions = getResourceDescriptions(config)
+    resourcesToUse = await selectResources(question, descriptions)
+    console.log(`Selected: ${resourcesToUse.join(", ")}\n`)
+  }
+
+  // Gather resource info (only for cloned repos)
+  const resourceInfos: ResourceInfo[] = []
+
+  for (const name of resourcesToUse) {
+    const path = getResourcePath(name)
+    if (path) {
+      resourceInfos.push({
+        name,
+        path,
+        notes: config.resources[name]?.notes,
+        searchPaths: config.resources[name]?.searchPaths,
+      })
+    }
+  }
+
+  if (resourceInfos.length === 0) {
+    console.error("Error: No btca resources found for selected resources.")
+    console.error("The resources may not be cloned yet. Try: forge list")
+    process.exit(1)
+  }
+
+  // Always use the first resource's directory as the working dir
+  // (using parent RESOURCES_DIR causes glob to search ALL repos, causing stack overflow)
+  // The prompt includes explicit paths to all selected resources
+  const resourceDir = resourceInfos[0].path
+
+  // Build and save prompt (inside resourceDir so OpenCode can read it)
+  const prompt = buildResearchPrompt(question, resourceInfos)
+  const promptFile = createPromptFile(prompt, resourceDir)
+  const timeoutMs = timeoutMinutes * 60 * 1000
+
+  console.log(`Researching: "${question}"`)
+  console.log(`Resources: ${resourceInfos.map((r) => r.name).join(", ")}`)
+  console.log(`Timeout: ${timeoutMinutes} minutes\n`)
+
+  try {
+    const result = await invokeResearchAgent(promptFile, resourceDir, timeoutMs)
+    if (result.ok) {
+      console.log(result.output)
+    } else {
+      console.error(`Error: ${result.output}`)
+      process.exit(1)
+    }
+  } finally {
+    cleanupPromptFile(promptFile)
+    releaseLock()
+  }
+}
+
+// Cleanup on exit signals
+process.on("SIGINT", () => {
+  releaseLock()
+  process.exit(130)
+})
+process.on("SIGTERM", () => {
+  releaseLock()
+  process.exit(143)
+})
+
+main().catch((err) => {
+  releaseLock()
+  console.error(err)
+  process.exit(1)
+})
