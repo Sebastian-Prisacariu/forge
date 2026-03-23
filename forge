@@ -27,14 +27,13 @@ const DEFAULT_TIMEOUT_MINUTES = 5
 const MAX_TIMEOUT_MINUTES = 30
 const LOCK_TIMEOUT_MS = 10 * 60 * 1000 // 10 minutes - stale lock threshold
 
-// Common models for reference
+// Common models for reference (run `opencode models` for full list)
 const COMMON_MODELS = [
-  { id: "anthropic/claude-sonnet-4", description: "Claude Sonnet 4 - Fast and capable (recommended)" },
-  { id: "anthropic/claude-opus-4", description: "Claude Opus 4 - Most capable, slower" },
-  { id: "anthropic/claude-haiku-4", description: "Claude Haiku 4 - Fastest, lightweight tasks" },
-  { id: "openai/gpt-4o", description: "GPT-4o - OpenAI's flagship model" },
-  { id: "openai/gpt-4o-mini", description: "GPT-4o Mini - Fast and affordable" },
-  { id: "google/gemini-2.5-pro", description: "Gemini 2.5 Pro - Google's advanced model" },
+  { id: "anthropic/claude-sonnet-4-5", description: "Claude Sonnet 4.5 - Fast and capable (recommended)" },
+  { id: "anthropic/claude-opus-4-5", description: "Claude Opus 4.5 - Most capable, slower" },
+  { id: "anthropic/claude-haiku-4-5", description: "Claude Haiku 4.5 - Fastest, lightweight tasks" },
+  { id: "anthropic/claude-sonnet-4-0", description: "Claude Sonnet 4.0 - Previous generation" },
+  { id: "anthropic/claude-3-5-sonnet-latest", description: "Claude 3.5 Sonnet - Stable classic" },
 ]
 
 // Directories to remove after cloning (bloat that causes glob issues)
@@ -668,7 +667,7 @@ Examples:
   forge research effect "Layer patterns"       → uses [effect]
   forge add zod                                → finds and adds Zod
   forge add effect -b v3.0 -n effect-v3        → add Effect v3.0 as "effect-v3"
-  forge model set anthropic/claude-sonnet-4   → set default model
+  forge model set anthropic/claude-sonnet-4-5 → set default model
   forge update                                 → update all cloned resources
   forge clean                                  → remove node_modules, dist, etc.
 
@@ -751,8 +750,7 @@ Commands:
   forge model clear        Clear default (use OpenCode's default)
 
 Examples:
-  forge model set anthropic/claude-sonnet-4
-  forge model set openai/gpt-4o
+  forge model set anthropic/claude-sonnet-4-5
   forge model clear
 `)
     return
@@ -773,7 +771,7 @@ Examples:
     const model = args[1]
     if (!model) {
       console.error("Error: Please provide a model name.")
-      console.log("Example: forge model set anthropic/claude-sonnet-4")
+      console.log("Example: forge model set anthropic/claude-sonnet-4-5")
       process.exit(1)
     }
     const config = loadForgeConfig()

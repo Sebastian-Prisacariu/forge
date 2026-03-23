@@ -104,7 +104,7 @@ forge model
 forge model list
 
 # Set default model for research
-forge model set anthropic/claude-sonnet-4
+forge model set anthropic/claude-sonnet-4-5
 
 # Clear default (use OpenCode's default)
 forge model clear
@@ -117,7 +117,7 @@ forge model clear
 forge --all "dependency injection patterns"
 
 # Override model for a single query
-forge --model anthropic/claude-opus-4 "complex architectural question"
+forge --model anthropic/claude-opus-4-5 "complex architectural question"
 
 # Custom timeout (default: 5min, max: 30min)
 forge --timeout 10 "complex architectural question"
