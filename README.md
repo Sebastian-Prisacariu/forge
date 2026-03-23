@@ -94,14 +94,30 @@ forge update effect
 forge clean
 ```
 
+### Configure Default Model
+
+```bash
+# Show current default model
+forge model
+
+# List common models
+forge model list
+
+# Set default model for research
+forge model set anthropic/claude-sonnet-4
+
+# Clear default (use OpenCode's default)
+forge model clear
+```
+
 ### Research Options
 
 ```bash
 # Search all resources
 forge --all "dependency injection patterns"
 
-# Use a specific model for research
-forge --model anthropic/claude-sonnet-4 "complex architectural question"
+# Override model for a single query
+forge --model anthropic/claude-opus-4 "complex architectural question"
 
 # Custom timeout (default: 5min, max: 30min)
 forge --timeout 10 "complex architectural question"
