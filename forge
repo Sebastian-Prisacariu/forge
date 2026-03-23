@@ -29,11 +29,11 @@ const LOCK_TIMEOUT_MS = 10 * 60 * 1000 // 10 minutes - stale lock threshold
 
 // Common models for reference (run `opencode models` for full list)
 const COMMON_MODELS = [
+  { id: "anthropic/claude-sonnet-4-6", description: "Claude Sonnet 4.6 - Latest, fast and capable" },
+  { id: "anthropic/claude-opus-4-6", description: "Claude Opus 4.6 - Latest, most capable" },
   { id: "anthropic/claude-sonnet-4-5", description: "Claude Sonnet 4.5 - Fast and capable (recommended)" },
   { id: "anthropic/claude-opus-4-5", description: "Claude Opus 4.5 - Most capable, slower" },
   { id: "anthropic/claude-haiku-4-5", description: "Claude Haiku 4.5 - Fastest, lightweight tasks" },
-  { id: "anthropic/claude-sonnet-4-0", description: "Claude Sonnet 4.0 - Previous generation" },
-  { id: "anthropic/claude-3-5-sonnet-latest", description: "Claude 3.5 Sonnet - Stable classic" },
 ]
 
 // Directories to remove after cloning (bloat that causes glob issues)
